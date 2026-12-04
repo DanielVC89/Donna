@@ -257,13 +257,65 @@ async function webhook(request, env, url) {
   }
   const estado = pago.status === 'approved' ? 'pagada' : ['rejected', 'cancelled', 'refunded', 'charged_back'].includes(pago.status) ? 'fallida' : null;
   if (estado && estado !== don.estado) {
-    await db(env, `donaciones?id=eq.${don.id}`, {
+    const filas = await db(env, `donaciones?id=eq.${don.id}&estado=neq.${estado}`, {
       method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
+      headers: { Prefer: 'return=representation' },
       body: JSON.stringify({ estado, mp_payment_id: String(pago.id), updated_at: new Date().toISOString() }),
     });
+    // Solo se envía el comprobante si este aviso fue el que marcó la donación como pagada (evita duplicados).
+    if (estado === 'pagada' && filas && filas.length) await enviarComprobante(env, don.id, String(pago.id));
   }
   return json({ ok: true });
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clp = (n) => '$' + String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+// Correo de comprobante para el donante.
+function comprobante(d, pagoId) {
+  const nombre = esc(d.donantes.nombre);
+  const titulo = esc(d.campanas.titulo);
+  const total = d.monto + d.propina;
+  const fecha = new Date(d.updated_at).toLocaleString('es-CL', { timeZone: 'America/Santiago', dateStyle: 'long', timeStyle: 'short' });
+  const fila = (a, b, fuerte) =>
+    `<tr><td style="padding:8px 0;font-size:15px;color:${fuerte ? '#1f2622' : '#66706a'};${fuerte ? 'font-weight:bold;border-top:1px solid #e5e8e3;' : ''}">${a}</td><td align="right" style="padding:8px 0;font-size:15px;color:#1f2622;${fuerte ? 'font-weight:bold;border-top:1px solid #e5e8e3;' : ''}">${b}</td></tr>`;
+  const html = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Comprobante de donación</title></head>
+<body style="margin:0;padding:0;background:#fafaf7;font-family:Arial,Helvetica,sans-serif;color:#1f2622">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafaf7"><tr><td align="center" style="padding:32px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border:1px solid #e5e8e3;border-radius:14px">
+<tr><td align="center" style="padding:32px 32px 8px"><a href="https://sumame.cl" style="text-decoration:none"><img src="https://sumame.cl/logo-email.png" width="64" height="58" alt="SumaMe" style="display:block;margin:0 auto 8px;border:0"><span style="font-size:24px;font-weight:bold;color:#274a34">Suma<span style="color:#5b9470">Me</span></span></a></td></tr>
+<tr><td style="padding:16px 32px 8px"><h1 style="margin:0 0 12px;font-size:22px;text-align:center">¡Gracias por tu donación, ${nombre}!</h1><p style="margin:0;font-size:16px;line-height:1.6">Recibimos tu aporte a <b>${titulo}</b>. Este es tu comprobante.</p></td></tr>
+<tr><td style="padding:16px 32px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+${fila('Donación a la campaña', clp(d.monto))}${fila('Propina voluntaria a SumaMe', clp(d.propina))}${fila('Total pagado', clp(total), true)}
+</table></td></tr>
+<tr><td style="padding:0 32px 8px"><p style="margin:0;font-size:13px;line-height:1.6;color:#66706a">Fecha: ${esc(fecha)}<br>N.º de operación (Mercado Pago): ${esc(pagoId)}</p></td></tr>
+<tr><td style="padding:16px 32px 32px"><p style="margin:0;font-size:13px;line-height:1.5;color:#66706a;border-top:1px solid #e5e8e3;padding-top:16px">El pago fue procesado por Mercado Pago. Conserva este correo como respaldo de tu aporte.</p></td></tr>
+</table><p style="margin:16px 0 0;font-size:12px;color:#66706a">© 2026 SumaMe · <a href="https://sumame.cl" style="color:#66706a">sumame.cl</a></p>
+</td></tr></table></body></html>`;
+  const text = `¡Gracias por tu donación, ${d.donantes.nombre}!\n\nRecibimos tu aporte a "${d.campanas.titulo}".\n\nDonación a la campaña: ${clp(d.monto)}\nPropina voluntaria a SumaMe: ${clp(d.propina)}\nTotal pagado: ${clp(total)}\n\nFecha: ${fecha}\nN.º de operación (Mercado Pago): ${pagoId}\n\nEl pago fue procesado por Mercado Pago. Conserva este correo como respaldo de tu aporte.\n\nSumaMe · https://sumame.cl`;
+  return { subject: 'Tu comprobante de donación en SumaMe', html, text };
+}
+
+async function enviarComprobante(env, donId, pagoId) {
+  try {
+    if (!env.RESEND_API_KEY) { console.error('Falta el secreto RESEND_API_KEY'); return; }
+    const d = (await db(env, `donaciones?id=eq.${donId}&select=monto,propina,updated_at,donantes(nombre,correo),campanas(titulo)`))[0];
+    if (!d || !d.donantes || !d.campanas) return;
+    const { subject, html, text } = comprobante(d, pagoId);
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.RESEND_API_KEY}` },
+      body: JSON.stringify({ from: 'SumaMe <no-reply@sumame.cl>', to: [d.donantes.correo], subject, html, text }),
+    });
+    if (!r.ok) { console.error('Resend', r.status, (await r.text()).slice(0, 200)); return; }
+    await db(env, `donaciones?id=eq.${donId}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({ comprobante_enviado_en: new Date().toISOString() }),
+    });
+  } catch (e) {
+    console.error('comprobante', e.message);
+  }
 }
 
 export default {
