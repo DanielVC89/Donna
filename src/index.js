@@ -123,12 +123,157 @@ async function callback(env, url) {
   }
 }
 
+
+const COMISION_SUMAME = 0.038;
+const PAGINA = (id, estado) => `${SITIO}/?donacion=${estado}#${id}`;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CORREO = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Devuelve un access token vigente del vendedor (renovándolo si está por vencer).
+async function tokenVendedor(env, perfilId) {
+  const filas = await db(env, `mp_vinculaciones?perfil_id=eq.${perfilId}&select=access_token,refresh_token,token_expira_en`);
+  const v = filas && filas[0];
+  if (!v) return null;
+  if (new Date(v.token_expira_en).getTime() - Date.now() > 2 * 24 * 3600 * 1000) return v.access_token;
+  const r = await fetch(MP_TOKEN, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      client_id: env.MP_CLIENT_ID,
+      client_secret: env.MP_CLIENT_SECRET,
+      grant_type: 'refresh_token',
+      refresh_token: v.refresh_token,
+    }),
+  });
+  if (!r.ok) return v.access_token;
+  const t = await r.json();
+  await db(env, `mp_vinculaciones?perfil_id=eq.${perfilId}`, {
+    method: 'PATCH',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      access_token: t.access_token,
+      refresh_token: t.refresh_token || v.refresh_token,
+      token_expira_en: new Date(Date.now() + (t.expires_in || 0) * 1000).toISOString(),
+      updated_at: new Date().toISOString(),
+    }),
+  });
+  return t.access_token;
+}
+
+// El donante elige monto y propina; aquí se crea el pago en la cuenta del vendedor con la comisión de SumaMe.
+async function donar(request, env) {
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'Solicitud inválida' }, 400); }
+  const monto = Number(b.monto), propina = Number(b.propina || 0);
+  const nombre = String(b.nombre || '').trim().slice(0, 60);
+  const apellidos = String(b.apellidos || '').trim().slice(0, 60);
+  const correo = String(b.correo || '').trim().toLowerCase().slice(0, 120);
+  if (!UUID.test(b.campana_id || '')) return json({ error: 'Campaña inválida' }, 400);
+  if (!Number.isInteger(monto) || monto < 1000 || monto > 5000000) return json({ error: 'El monto mínimo es $1.000' }, 400);
+  if (!Number.isInteger(propina) || propina < 0 || propina > monto) return json({ error: 'Revisa el monto de la propina' }, 400);
+  if (!nombre || !apellidos || !CORREO.test(correo)) return json({ error: 'Revisa tus datos' }, 400);
+  const vis = b.visibilidad === 'f' ? 'f' : 'n';
+
+  const camp = (await db(env, `campanas?id=eq.${b.campana_id}&select=id,titulo,estado,creador_id,fecha_termino`))[0];
+  if (!camp || camp.estado !== 'activa' || new Date(camp.fecha_termino) < new Date()) {
+    return json({ error: 'Esta campaña no puede recibir donaciones' }, 409);
+  }
+  const token = await tokenVendedor(env, camp.creador_id);
+  if (!token) return json({ error: 'Esta campaña no puede recibir donaciones' }, 409);
+
+  let donante = (await db(env, `donantes?correo=eq.${encodeURIComponent(correo)}&select=id`))[0];
+  if (!donante) {
+    try {
+      donante = (await db(env, 'donantes', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ nombre, apellidos, correo }),
+      }))[0];
+    } catch {
+      donante = (await db(env, `donantes?correo=eq.${encodeURIComponent(correo)}&select=id`))[0];
+    }
+  }
+  if (!donante) return json({ error: 'No pudimos registrar tus datos' }, 500);
+
+  const don = (await db(env, 'donaciones', {
+    method: 'POST',
+    headers: { Prefer: 'return=representation' },
+    body: JSON.stringify({
+      campana_id: camp.id, donante_id: donante.id, monto, propina, tipo: 'unica',
+      estado: 'pendiente', mostrar_nombre: vis, mostrar_monto: !!b.mostrar_monto,
+    }),
+  }))[0];
+
+  // Comisión de SumaMe: 3,8% del monto + la propina (descontada la comisión que cobra Mercado Pago sobre ella).
+  const comision = Math.round(COMISION_SUMAME * monto + 0.962 * propina);
+  const r = await fetch('https://api.mercadopago.com/checkout/preferences', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      items: [{ id: camp.id, title: `Donación: ${camp.titulo}`.slice(0, 100), quantity: 1, currency_id: 'CLP', unit_price: monto + propina }],
+      payer: { name: nombre, surname: apellidos, email: correo },
+      marketplace_fee: comision,
+      external_reference: don.id,
+      notification_url: `${SITIO}/api/mp/webhook?d=${don.id}`,
+      back_urls: { success: PAGINA(camp.id, 'ok'), pending: PAGINA(camp.id, 'pendiente'), failure: PAGINA(camp.id, 'error') },
+      auto_return: 'approved',
+      statement_descriptor: 'SUMAME',
+    }),
+  });
+  if (!r.ok) {
+    console.error('MP preferencia', r.status, (await r.text()).slice(0, 300));
+    await db(env, `donaciones?id=eq.${don.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ estado: 'fallida' }) });
+    return json({ error: 'No pudimos iniciar el pago. Intenta de nuevo.' }, 502);
+  }
+  const pref = await r.json();
+  await db(env, `donaciones?id=eq.${don.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ mp_preference_id: pref.id }) });
+  return json({ url: pref.init_point });
+}
+
+// Mercado Pago avisa aquí cuando cambia el estado de un pago. Se verifica consultando a Mercado Pago directamente.
+async function webhook(request, env, url) {
+  const don_id = url.searchParams.get('d') || '';
+  if (!UUID.test(don_id)) return json({ ok: true });
+  let cuerpo = {};
+  try { cuerpo = await request.json(); } catch {}
+  const tipo = cuerpo.type || url.searchParams.get('type') || url.searchParams.get('topic');
+  const pagoId = (cuerpo.data && cuerpo.data.id) || url.searchParams.get('data.id') || url.searchParams.get('id');
+  if (tipo !== 'payment' || !pagoId) return json({ ok: true });
+
+  const don = (await db(env, `donaciones?id=eq.${don_id}&select=id,monto,propina,estado,campana_id`))[0];
+  if (!don) return json({ ok: true });
+  const camp = (await db(env, `campanas?id=eq.${don.campana_id}&select=creador_id`))[0];
+  const token = camp && (await tokenVendedor(env, camp.creador_id));
+  if (!token) return json({ ok: true });
+
+  const r = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(pagoId)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!r.ok) return json({ error: 'reintentar' }, 502);
+  const pago = await r.json();
+  if (pago.external_reference !== don.id || Number(pago.transaction_amount) !== don.monto + don.propina) {
+    console.error('Pago no coincide con la donación', don.id);
+    return json({ ok: true });
+  }
+  const estado = pago.status === 'approved' ? 'pagada' : ['rejected', 'cancelled', 'refunded', 'charged_back'].includes(pago.status) ? 'fallida' : null;
+  if (estado && estado !== don.estado) {
+    await db(env, `donaciones?id=eq.${don.id}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({ estado, mp_payment_id: String(pago.id), updated_at: new Date().toISOString() }),
+    });
+  }
+  return json({ ok: true });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (url.pathname === '/api/mp/iniciar' && request.method === 'POST') return await iniciar(request, env);
       if (url.pathname === '/api/mp/callback' && request.method === 'GET') return await callback(env, url);
+      if (url.pathname === '/api/donar' && request.method === 'POST') return await donar(request, env);
+      if (url.pathname === '/api/mp/webhook') return await webhook(request, env, url);
     } catch (e) {
       console.error('error', e.message);
       return json({ error: 'Error interno' }, 500);
